@@ -117,9 +117,10 @@
   <section class="panel">
     <h2>检疫报告</h2>
     <div class="tabs" role="tablist">
-      <button role="tab" aria-selected="true" data-tab="sections">节与导出</button>
+      <button role="tab" aria-selected="false" data-tab="sections">节与导出</button>
       <button role="tab" aria-selected="false" data-tab="report">校验结果</button>
       <button role="tab" aria-selected="false" data-tab="slot">槽位与下载</button>
+      <button role="tab" aria-selected="false" data-tab="diff">差分与固定</button>
     </div>
     <div class="tabpane active" id="pane-sections">
       <div id="sourceInfo" class="kv"><span class="k">来源</span><span class="v muted">尚未选择</span></div>
@@ -150,6 +151,47 @@
       <div class="spacer" style="height:14px"></div>
       <h2 style="margin:0 0 8px;padding:0;background:none;border:0">清理日志</h2>
       <div id="journalOut" class="log">—</div>
+    </div>
+    <div class="tabpane" id="pane-diff">
+      <div class="cols">
+        <div>
+          <h2 style="margin:0 0 10px;padding:0;background:none;border:0">差分包还原</h2>
+          <label class="field">上传差分包（.wdl，魔数 00 77 64 6c）
+            <input type="file" id="diffFile" accept=".wdl,application/octet-stream">
+          </label>
+          <label class="field">或选择内置差分样本
+            <select id="diffSample"></select>
+          </label>
+          <label class="field">基线代（可选；留空按内嵌基线摘要自动匹配在库代）
+            <input id="diffBaselineGen" placeholder="例如 1" spellcheck="false"></label>
+          <label class="field">必选导出函数
+            <input id="diffRequired" value="run" spellcheck="false"></label>
+          <div class="row" style="margin-top:10px">
+            <button class="ghost" id="btnDiffTrial">试跑还原</button>
+            <button class="primary" id="btnDiffPublish">还原并发布</button>
+          </div>
+          <div class="spacer" style="height:12px"></div>
+          <div id="diffOut"><div class="muted small">选择内置差分样本或上传 .wdl 后试跑。缺基线会提示需重拉整包；违规返回字节偏移与原因。</div></div>
+        </div>
+        <div>
+          <h2 style="margin:0 0 10px;padding:0;background:none;border:0">导出当前槽位差分包</h2>
+          <label class="field">选择在库基线代
+            <select id="diffExportGen"></select>
+          </label>
+          <div class="row" style="margin-top:10px">
+            <button class="ghost" id="btnDiffExport">流式下载差分包</button>
+          </div>
+          <div class="spacer" style="height:14px"></div>
+          <h2 style="margin:0 0 10px;padding:0;background:none;border:0">固定 / 解固在库代</h2>
+          <div class="muted small" style="margin-bottom:8px">固定或有在途读写的代不会删盘；解固退位且无引用后按 TTL 回收。</div>
+          <div class="row">
+            <button class="ghost" id="btnPin">固定所选代</button>
+            <button class="ghost" id="btnUnpin">解固所选代</button>
+          </div>
+          <div class="spacer" style="height:14px"></div>
+          <div id="diffSamplesOut" class="log">—</div>
+        </div>
+      </div>
     </div>
   </section>
 </main>
@@ -415,8 +457,9 @@
         $('slotOut').innerHTML = '<span class="k">槽位</span><span class="v muted">空</span>';
       }
       $('blobsOut').textContent = body.blobs.length
-        ? body.blobs.map((b) => `${b.id} gen=${b.generation} refs=${b.refs} retired=${b.retired} file=${b.fileExists ? 'on-disk' : 'gone'} size=${fmt(b.size)}`).join('\n')
+        ? body.blobs.map((b) => `${b.id} gen=${b.generation} refs=${b.refs} pinned=${b.pinned} retired=${b.retired} file=${b.fileExists ? 'on-disk' : 'gone'} size=${fmt(b.size)}`).join('\n')
         : '无快照';
+      if (typeof refreshDiffExportGens === 'function') refreshDiffExportGens();
       $('journalOut').textContent = body.journal.length
         ? body.journal.map((j) => `${new Date(j.at).toLocaleTimeString()} ${JSON.stringify(j.event ? j : j)}`).join('\n')
         : '无事件';
@@ -452,6 +495,124 @@
       $('health').className = 'badge bad';
     }
   }
+
+  // ---------- differential packages ----------
+  const diffState = { samples: [], file: null };
+
+  async function loadDiffSamples() {
+    const body = await api('/api/diff/samples');
+    diffState.samples = body.samples;
+    const sel = $('diffSample');
+    sel.innerHTML = '<option value="">— 选择内置差分样本 —</option>' + body.samples.map((s) =>
+      `<option value="${esc(s.id)}">${esc(s.label)}（${esc(s.expect)}）</option>`).join('');
+    $('diffSamplesOut').textContent = body.samples.map((s) => `${s.id} · ${s.expect} · 基线 ${s.baseline || '-'}`).join('\n');
+  }
+
+  function diffQuery(extra) {
+    const p = new URLSearchParams();
+    const req = parseList($('diffRequired').value);
+    if (req.length) p.set('required', req.join(','));
+    const gen = $('diffBaselineGen').value.trim();
+    if (gen) p.set('generation', gen);
+    if (extra) Object.entries(extra).forEach(([k, v]) => p.set(k, v));
+    return p;
+  }
+
+  async function diffRequest(route) {
+    const p = diffQuery();
+    if (diffState.file) {
+      return api(route + (p.toString() ? '?' + p : ''), {
+        method: 'POST', body: diffState.file, headers: { 'content-type': 'application/octet-stream' },
+      });
+    }
+    const id = $('diffSample').value;
+    if (!id) throw new Error('请选择内置差分样本或上传 .wdl');
+    p.set('sample', id);
+    return api(route + '?' + p.toString(), { method: 'POST' });
+  }
+
+  function renderDiffResult(body, published) {
+    const rows = (body.instructions || []).map((ins) => {
+      const kind = ins.op === 'reuse'
+        ? '<span class="tag keep">复用</span>'
+        : '<span class="tag std">内联</span>';
+      const detail = ins.op === 'reuse'
+        ? `基线节号 ${ins.sectionIndex}（id ${ins.sectionId}${ins.name ? ' · ' + esc(ins.name) : ''}）`
+        : `内联节 id ${ins.sectionId}${ins.name ? ' · ' + esc(ins.name) : ''}`;
+      return `<tr><td class="num">${ins.index}</td><td>${kind}</td><td>${detail}</td><td class="num">${fmt(ins.bytes)}</td></tr>`;
+    }).join('');
+    $('diffOut').innerHTML = `<div class="result ok"><h3>${published ? '还原并发布成功' : '试跑还原成功（未改动槽位）'}</h3>` +
+      `<div class="kv"><span class="k">还原大小</span><span class="v">${fmt(body.size)} (${body.size} 字节)</span>` +
+      `<span class="k">目标摘要匹配</span><span class="v">${body.sha256 === body.targetSha256 ? '是 · 逐字节一致' : '否'}</span>` +
+      `<span class="k">复用 / 内联</span><span class="v">${body.reuseCount} / ${body.inlineCount}</span>` +
+      `<span class="k">基线代</span><span class="v">${body.baselineGeneration ?? '—'}</span>` +
+      (body.generation ? `<span class="k">发布代</span><span class="v">${body.generation}</span>` : '') +
+      `<span class="k">峰值 RSS 增量</span><span class="v">${fmt(body.peakRssDelta || 0)}</span></div></div>` +
+      `<div style="height:12px"></div><table><thead><tr><th>#</th><th>处置</th><th>节</th><th>字节</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  function renderDiffError(err) {
+    const b = err.body || {};
+    $('diffOut').innerHTML = `<div class="result error"><h3>还原被拒绝</h3>` +
+      `<div class="kv"><span class="k">阶段</span><span class="v">${esc(b.phase || 'diff')}</span>` +
+      (b.code ? `<span class="k">代码</span><span class="v">${esc(b.code)}</span>` : '') +
+      (b.offset != null ? `<span class="k">字节偏移</span><span class="v">${hex(b.offset)} (${b.offset})</span>` : '') +
+      `<span class="k">原因</span><span class="v">${esc(b.error || err.message)}</span>` +
+      `<span class="k">进程 / 槽位</span><span class="v">存活，原槽位与在途下载不变</span></div></div>`;
+  }
+
+  async function runDiff(publish) {
+    const btn = publish ? $('btnDiffPublish') : $('btnDiffTrial');
+    setBusy(btn, true, publish ? '还原发布中…' : '试跑中…');
+    try {
+      const body = await diffRequest(publish ? '/api/diff/restore/publish' : '/api/diff/restore/trial');
+      renderDiffResult(body, publish);
+      toast(publish ? '已还原并发布 generation ' + body.generation : '试跑还原通过');
+      refreshSlot();
+    } catch (err) { renderDiffError(err); toast(err.message, true); }
+    finally { setBusy(btn, false); }
+  }
+
+  async function refreshDiffExportGens() {
+    const body = await api('/api/state');
+    const gens = body.blobs.map((b) => b.generation).sort((a, c) => a - c);
+    const current = $('diffExportGen').value;
+    $('diffExportGen').innerHTML = gens.map((g) => `<option value="${g}" ${String(g) === current ? 'selected' : ''}>generation ${g}</option>`).join('') || '<option value="">（无在库代）</option>';
+  }
+
+  async function exportDiff() {
+    const gen = $('diffExportGen').value;
+    if (!gen) return toast('没有可用的在库基线代', true);
+    const url = `/api/slots/current/diff/${encodeURIComponent(gen)}`;
+    // Navigate to the streaming endpoint so the browser downloads without
+    // buffering the (potentially 32 MiB) package in page memory.
+    window.location.href = url;
+    toast('开始流式下载 generation ' + gen + ' 到当前槽位的差分包');
+  }
+
+  async function setPin(pin) {
+    const gen = $('diffExportGen').value;
+    if (!gen) return toast('请先选择在库代', true);
+    try {
+      const body = await api(`/api/slots/${pin ? 'pin' : 'unpin'}?generation=${encodeURIComponent(gen)}`, { method: 'POST' });
+      toast((pin ? '已固定' : '已解固') + ' generation ' + gen);
+      $('blobsOut').textContent = body.blobs.map((b) => `${b.id} gen=${b.generation} refs=${b.refs} pinned=${b.pinned} retired=${b.retired} file=${b.fileExists ? 'on-disk' : 'gone'}`).join('\n');
+      refreshSlot();
+    } catch (err) { toast(err.message, true); }
+  }
+
+  $('btnDiffTrial').addEventListener('click', () => runDiff(false));
+  $('btnDiffPublish').addEventListener('click', () => runDiff(true));
+  $('btnDiffExport').addEventListener('click', exportDiff);
+  $('btnPin').addEventListener('click', () => setPin(true));
+  $('btnUnpin').addEventListener('click', () => setPin(false));
+  $('diffFile').addEventListener('change', () => {
+    diffState.file = $('diffFile').files[0] || null;
+    if (diffState.file) $('diffSample').value = '';
+  });
+  $('diffSample').addEventListener('change', () => { diffState.file = null; $('diffFile').value = ''; });
+
+  loadDiffSamples().then(refreshDiffExportGens).catch((e) => toast(e.message, true));
 
   // ---------- tabs / wiring ----------
   function switchTab(name) {

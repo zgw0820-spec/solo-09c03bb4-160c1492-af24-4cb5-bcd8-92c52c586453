@@ -412,7 +412,11 @@ test('publisher page is served and exposes the bench + publish controls', async 
     for (const id of ['btnQuarantine', 'btnPublish', 'btnPublishDry', 'samples', 'slotOut', 'downloadLink']) {
       assert.ok(html.includes(`id="${id}"`), `missing control ${id}`);
     }
+    for (const id of ['btnDiffTrial', 'btnDiffPublish', 'btnDiffExport', 'btnPin', 'btnUnpin', 'diffSample', 'pane-diff']) {
+      assert.ok(html.includes(`id="${id}"`), `missing diff control ${id}`);
+    }
     assert.ok(html.includes('/api/slots/current/download'));
+    assert.ok(html.includes('/api/diff/restore/trial'));
     const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
     assert.doesNotThrow(() => new Function(script), 'publisher script must parse');
     const redirect = await fetch(`${app.base}/`, { redirect: 'manual' });

@@ -23,6 +23,8 @@ const { pipeline } = require('stream/promises');
 
 const wasm = require('./lib/wasm');
 const samples = require('./lib/samples');
+const diffSamples = require('./lib/diffsamples');
+const diff = require('./lib/diff');
 const { SlotStore, SlotError } = require('./lib/slotstore');
 
 const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
@@ -61,7 +63,7 @@ function createApp(opts = {}) {
   app.use('/publish/api', publisherApi);
 
   const sendError = (res, err, phase) => {
-    if (err instanceof wasm.WasmError) {
+    if (err instanceof wasm.WasmError || err instanceof diff.DiffError) {
       return res.status(422).json({
         ok: false,
         phase,
@@ -282,6 +284,249 @@ function createApp(opts = {}) {
     res.json({ ok: true, blobs: store.blobInfo() });
   });
 
+  // ---- pin / unpin generations in the library ----------------------------
+
+  const resolveSnapshot = (req) => {
+    if (req.query.generation !== undefined) {
+      const generation = Number(req.query.generation);
+      if (!Number.isInteger(generation) || generation < 1) {
+        throw new SlotError('bad-generation', 'generation must be a positive integer', { status: 400 });
+      }
+      const snapshot = store.byGeneration(generation);
+      if (!snapshot) throw new SlotError('unknown-generation', `generation ${generation} is not in the library`, { status: 404 });
+      return snapshot;
+    }
+    if (req.query.id) {
+      const snapshot = store.snapshots.get(String(req.query.id)) || null;
+      if (!snapshot) throw new SlotError('unknown-snapshot', `unknown snapshot ${req.query.id}`, { status: 404 });
+      return snapshot;
+    }
+    throw new SlotError('missing-target', 'specify ?generation=<n> or ?id=<snapshot id>', { status: 400 });
+  };
+
+  publicApi.post('/slots/pin', (req, res) => {
+    try {
+      const snapshot = resolveSnapshot(req);
+      const info = store.pin(snapshot.id);
+      res.json({ ok: true, slot: info, blobs: store.blobInfo() });
+    } catch (err) { sendError(res, err, 'pin'); }
+  });
+
+  publicApi.post('/slots/unpin', (req, res) => {
+    try {
+      const snapshot = resolveSnapshot(req);
+      const info = store.unpin(snapshot.id);
+      res.json({ ok: true, slot: info, blobs: store.blobInfo() });
+    } catch (err) { sendError(res, err, 'unpin'); }
+  });
+
+  // ---- differential packages ---------------------------------------------
+
+  publicApi.get('/diff/samples', (req, res) => {
+    res.json({ ok: true, samples: diffSamples.allDiffSamples() });
+  });
+
+  publicApi.get('/diff/samples/:id/raw', (req, res) => {
+    const meta = diffSamples.findDiffSample(String(req.params.id));
+    if (!meta) return res.status(404).json({ ok: false, error: 'unknown diff sample' });
+    const tmp = path.join(stagingDir, `diff-dl-${crypto.randomBytes(8).toString('hex')}.wdl`);
+    try {
+      const size = diffSamples.writeDiffSample(meta.id, tmp);
+      res.setHeader('content-type', 'application/octet-stream');
+      res.setHeader('content-length', String(size));
+      res.setHeader('x-diff-sample', meta.id);
+      res.on('close', () => safeUnlink(tmp));
+      pipeline(fs.createReadStream(tmp), res).catch(() => safeUnlink(tmp));
+    } catch (e) {
+      safeUnlink(tmp);
+      sendError(res, e, 'diff-sample');
+    }
+  });
+
+  /**
+   * Resolve an incoming diff body. A ?sample= diff sample is generated into
+   * staging; anything else is a raw streamed upload. `?baseline=` may name a
+   * diff sample whose baseline must already be in the library; callers still
+   * verify the embedded digest against the resolved snapshot.
+   */
+  const resolveDiffSource = async (req) => {
+    if (req.query.sample) {
+      const meta = diffSamples.findDiffSample(String(req.query.sample));
+      if (!meta) throw new SlotError('unknown-diff-sample', 'unknown diff sample', { status: 404 });
+      const file = path.join(stagingDir, `diff-${meta.id}-${crypto.randomBytes(8).toString('hex')}.wdl`);
+      diffSamples.writeDiffSample(meta.id, file);
+      return { file, sourceName: `diff-sample:${meta.id}`, meta, cleanup: () => safeUnlink(file) };
+    }
+    const file = path.join(stagingDir, `diff-up-${crypto.randomBytes(12).toString('hex')}.wdl`);
+    if (!req.headers['content-length'] && !req.headers['transfer-encoding']) {
+      safeUnlink(file);
+      throw new SlotError('empty-body', 'no diff bytes: send a raw body or ?sample=<id>', { status: 400 });
+    }
+    const upload = await takeLimited(req, MAX_UPLOAD_BYTES, file);
+    if (upload.truncated) {
+      safeUnlink(file);
+      throw new SlotError('too-large', `upload exceeds ${MAX_UPLOAD_BYTES} bytes`, { status: 413 });
+    }
+    if (!upload.size) {
+      safeUnlink(file);
+      throw new SlotError('empty-body', 'empty diff body', { status: 400 });
+    }
+    return { file, size: upload.size, sourceName: 'upload', cleanup: () => safeUnlink(file) };
+  };
+
+  const withDiffSource = async (req, fn) => {
+    let source;
+    try {
+      source = await resolveDiffSource(req);
+      return await fn(source);
+    } finally {
+      if (source && source.cleanup) source.cleanup();
+    }
+  };
+
+  /**
+   * Find the in-library baseline for a parsed diff: the ?generation= hint when
+   * given, otherwise any snapshot whose digest equals the embedded baseline.
+   * Missing baselines are a distinct 404 so nodes know they must full-pull.
+   */
+  const resolveBaselineSnapshot = (parsed, req) => {
+    let snapshot = null;
+    if (req.query.generation !== undefined) {
+      const generation = Number(req.query.generation);
+      if (!Number.isInteger(generation) || generation < 1) {
+        throw new SlotError('bad-generation', 'generation must be a positive integer', { status: 400 });
+      }
+      snapshot = store.byGeneration(generation);
+      if (!snapshot) throw new SlotError('baseline-missing', `baseline generation ${generation} is not in the library`, { status: 404 });
+      if (snapshot.sha256 !== parsed.baselineSha256) {
+        throw new SlotError('baseline-mismatch', `generation ${generation} digest does not match the diff baseline digest`, { status: 409 });
+      }
+    } else {
+      snapshot = store.bySha(parsed.baselineSha256);
+      if (!snapshot) {
+        throw new SlotError('baseline-missing', 'no in-library generation matches the diff baseline SHA-256; full package pull required', { status: 404 });
+      }
+    }
+    if (!fs.existsSync(snapshot.file)) {
+      throw new SlotError('baseline-missing', 'baseline snapshot file is gone from disk', { status: 404 });
+    }
+    return snapshot;
+  };
+
+  /** Shared restore core used by both the trial and the publish endpoints. */
+  const restoreFromSource = async (source, req, { publish }) => {
+    const required = parseList(req.query.required, ['run']);
+    const parsed = diff.parseDiffFile(source.file);
+    const baseline = resolveBaselineSnapshot(parsed, req);
+    const handle = store.acquireSnapshot(baseline);
+    const out = path.join(stagingDir, `restored-${crypto.randomBytes(12).toString('hex')}.wasm`);
+    // Measure only the streaming restore window: request bytes are already on
+    // disk by now, so this isolates section reuse/inlining memory from the
+    // upload path and matches the published 32 MiB RSS accounting.
+    const rssBefore = process.memoryUsage.rss();
+    try {
+      const result = diff.restoreDiffFile(source.file, handle.snapshot.file, out, { requiredNames: required });
+      const peakRssDelta = Math.max(0, process.memoryUsage.rss() - rssBefore);
+      if (!publish) {
+        safeUnlink(out);
+        return { ok: true, published: false, trial: true, ...result, baselineGeneration: baseline.generation, peakRssDelta };
+      }
+      // Publish the restored bytes through the normal slot machinery: the file
+      // is already strictly validated, so move it into place and swap.
+      const finalPath = path.join(slotDir, `slot-gen-restored-${result.sha256.slice(0, 12)}.wasm`);
+      fs.renameSync(out, finalPath);
+      const blob = store.publish({
+        file: finalPath,
+        size: result.size,
+        sha256: result.sha256,
+        exports: result.exports,
+        retained: [],
+        sourceSize: result.size,
+      });
+      log({ event: 'restored-published', generation: blob.generation, size: result.size, sha256: result.sha256, baselineGeneration: baseline.generation });
+      return {
+        ok: true, published: true, trial: false, ...result,
+        generation: blob.generation, publishedAt: blob.createdAt, baselineGeneration: baseline.generation, peakRssDelta,
+      };
+    } catch (err) {
+      safeUnlink(out);
+      throw err;
+    } finally {
+      handle.release();
+    }
+  };
+
+  publicApi.post('/diff/restore/trial', (req, res) => withDiffSource(req, (source) =>
+    restoreFromSource(source, req, { publish: false }).then((body) => res.json(body)),
+  ).catch((err) => sendError(res, err, 'diff-trial')));
+
+  publicApi.post('/diff/restore/publish', (req, res) => withDiffSource(req, (source) =>
+    restoreFromSource(source, req, { publish: true }).then((body) => res.status(201).json(body)),
+  ).catch((err) => sendError(res, err, 'diff-publish')));
+
+  /**
+   * Stream a diff from any in-library baseline generation to the current slot.
+   * The whole package is generated through 64 KiB windows on a staging file and
+   * streamed back; both endpoints take references so neither snapshot can be
+   * reaped while bytes are flowing.
+   */
+  const diffDownloadHandler = (req, res) => {
+    let baselineHandle = null;
+    let targetHandle = null;
+    let staging = null;
+    const cleanup = () => {
+      if (staging) safeUnlink(staging);
+      if (baselineHandle) baselineHandle.release();
+      if (targetHandle) targetHandle.release();
+    };
+    try {
+      const generation = Number(req.params.generation);
+      if (!Number.isInteger(generation) || generation < 1) {
+        return res.status(400).json({ ok: false, code: 'bad-generation', error: 'generation must be a positive integer' });
+      }
+      const baseline = store.byGeneration(generation);
+      if (!baseline) return res.status(404).json({ ok: false, code: 'baseline-missing', error: `generation ${generation} is not in the library` });
+      if (!store.slot) return res.status(404).json({ ok: false, code: 'no-slot', error: 'no current slot to diff against' });
+      baselineHandle = store.acquireSnapshot(baseline);
+      targetHandle = store.acquire();
+      if (!fs.existsSync(baseline.file) || !fs.existsSync(targetHandle.snapshot.file)) {
+        cleanup();
+        return res.status(500).json({ ok: false, error: 'snapshot file missing from disk' });
+      }
+      staging = path.join(stagingDir, `export-diff-${crypto.randomBytes(10).toString('hex')}.wdl`);
+      const meta = diff.buildDiffFile(baseline.file, targetHandle.snapshot.file, staging);
+      const size = fs.statSync(staging).size;
+      res.setHeader('content-type', 'application/octet-stream');
+      res.setHeader('content-length', String(size));
+      res.setHeader('content-disposition', `attachment; filename="slot-gen${targetHandle.snapshot.generation}-from-gen${generation}.wdl"`);
+      res.setHeader('x-diff-baseline-generation', String(generation));
+      res.setHeader('x-diff-target-generation', String(targetHandle.snapshot.generation));
+      res.setHeader('x-diff-baseline-sha256', meta.baselineSha256);
+      res.setHeader('x-diff-target-sha256', meta.targetSha256);
+      res.setHeader('cache-control', 'no-store');
+      res.on('close', cleanup);
+      res.on('finish', cleanup);
+      pipeline(fs.createReadStream(staging, { highWaterMark: 64 * 1024 }), res).catch(() => cleanup());
+    } catch (err) {
+      cleanup();
+      sendError(res, err, 'diff-export');
+    }
+  };
+
+  publicApi.get('/slots/current/diff/:generation', diffDownloadHandler);
+  publicApi.get('/diff/export/:generation', diffDownloadHandler);
+
+  // Publisher-surface mirrors for integrations that only reach /publish/api.
+  publisherApi.get('/diff/samples', (req, res) => {
+    res.json({ ok: true, samples: diffSamples.allDiffSamples() });
+  });
+  publisherApi.post('/diff/restore/trial', (req, res) => withDiffSource(req, (source) =>
+    restoreFromSource(source, req, { publish: false }).then((body) => res.json(body)),
+  ).catch((err) => sendError(res, err, 'diff-trial')));
+  publisherApi.post('/diff/restore/publish', (req, res) => withDiffSource(req, (source) =>
+    restoreFromSource(source, req, { publish: true }).then((body) => res.status(201).json(body)),
+  ).catch((err) => sendError(res, err, 'diff-publish')));
+
   // ---- publish -----------------------------------------------------------
 
   const publishHandler = (req, res) => withSource(req, stagingDir, 'p-', async (source) => {
@@ -394,7 +639,7 @@ function createApp(opts = {}) {
     return sendError(res, err, 'http');
   });
 
-  return { app, store, log, journal, publishFile, runQuarantine, loadSession, dataDir, sessionMeta, constants: { MAX_UPLOAD_BYTES, SESSION_TTL_MS } };
+  return { app, store, log, journal, publishFile, runQuarantine, loadSession, dataDir, sessionMeta, diff, diffSamples, constants: { MAX_UPLOAD_BYTES, SESSION_TTL_MS } };
 }
 
 function safeUnlink(file) {
